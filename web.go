@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +45,7 @@ type web struct {
 
 	mu       sync.Mutex
 	sessions map[string]session
+	wipeWG   sync.WaitGroup
 }
 
 type repoView struct {
@@ -128,7 +131,9 @@ var (
 	writeConfigsFn = writeConfigs
 	closeShareFn   = closeShare
 	deleteUserFn   = deleteUser
+	renameFn       = os.Rename
 	removeAllFn    = os.RemoveAll
+	repoPathFn     = repoPath
 )
 
 // apply pushes the saved state to Samba and Avahi.
@@ -509,8 +514,9 @@ func (w *web) deleteRepo(rw http.ResponseWriter, r *http.Request) {
 		// Always honor wipe once the repo is removed from state.json and closed in smbd;
 		// leaving the directory behind would leave no UI to delete it and would expose
 		// old backup data if a same-name repository is created later.
-		if err := removeAllFn(repoPath(name)); err != nil {
-			errs = append(errs, fmt.Errorf("delete backup data %s: %w", repoPath(name), err))
+		dir := repoPathFn(name)
+		if err := w.wipeRepoAsync(dir); err != nil {
+			errs = append(errs, fmt.Errorf("delete backup data %s: %w", dir, err))
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
@@ -518,6 +524,29 @@ func (w *web) deleteRepo(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(rw, r, "/", http.StatusSeeOther)
+}
+
+// wipeRepoAsync atomically renames repoDir to a unique sibling path prefixed
+// with deletingPrefix and removes it in the background so large sparsebundles
+// do not block HTTP requests or race with immediate same-name recreation.
+func (w *web) wipeRepoAsync(repoDir string) error {
+	repoDir = filepath.Clean(repoDir)
+	trashPath := filepath.Join(filepath.Dir(repoDir), deletingPrefix+filepath.Base(repoDir)+"-"+rand.Text())
+	if err := renameFn(repoDir, trashPath); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	removeAll := removeAllFn
+	w.wipeWG.Add(1)
+	go func() {
+		defer w.wipeWG.Done()
+		if err := removeAll(trashPath); err != nil {
+			log.Printf("wipe %s: %v", trashPath, err)
+		}
+	}()
+	return nil
 }
 
 // ---- credentials ----
