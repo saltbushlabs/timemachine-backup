@@ -186,8 +186,9 @@ func newTestWebWithRepo(t *testing.T, credEnabled bool) (*web, *Store, http.Hand
 	sharesConfPath = filepath.Join(dir, "shares.conf")
 	avahiServicePath = filepath.Join(dir, "timemachine.service")
 
+	admin := &Admin{Username: "admin", Salt: []byte("salt"), Hash: []byte("hash")}
 	if _, err := store.Update(func(st *State) error {
-		st.Admin = &Admin{Username: "admin", Salt: []byte("salt"), Hash: []byte("hash")}
+		st.Admin = admin
 		st.Repos = []*Repo{
 			{
 				Name:    "macbook",
@@ -207,7 +208,7 @@ func newTestWebWithRepo(t *testing.T, credEnabled bool) (*web, *Store, http.Hand
 	w := newWeb(store, newSupervisor(), newStatsCache(), "tm-test")
 	token := "test-session"
 	w.mu.Lock()
-	w.sessions[token] = time.Now().Add(time.Hour)
+	w.sessions[token] = session{exp: time.Now().Add(time.Hour), adminID: adminIdentity(admin)}
 	w.mu.Unlock()
 	cookie := &http.Cookie{
 		Name:     sessionCookie,
