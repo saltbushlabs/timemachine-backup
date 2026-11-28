@@ -51,8 +51,9 @@ func TestNewSecretHostnameNormalization(t *testing.T) {
 
 func TestRepoPageHostnameNormalization(t *testing.T) {
 	store := &Store{path: filepath.Join(t.TempDir(), "state.json")}
+	admin := &Admin{Username: "admin"}
 	if _, err := store.Update(func(st *State) error {
-		st.Admin = &Admin{Username: "admin"}
+		st.Admin = admin
 		st.Repos = []*Repo{{Name: "macbook", Enabled: true, Created: time.Now()}}
 		return nil
 	}); err != nil {
@@ -64,7 +65,7 @@ func TestRepoPageHostnameNormalization(t *testing.T) {
 		t.Run(host, func(t *testing.T) {
 			w := newWeb(store, newSupervisor(), newStatsCache(), host)
 			w.mu.Lock()
-			w.sessions["test-session"] = time.Now().Add(time.Hour)
+			w.sessions["test-session"] = session{exp: time.Now().Add(time.Hour), adminID: adminIdentity(admin)}
 			w.mu.Unlock()
 
 			req := httptest.NewRequest(http.MethodGet, "/repos/macbook", nil)
