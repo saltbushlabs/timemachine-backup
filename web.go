@@ -124,9 +124,16 @@ func (w *web) fail(rw http.ResponseWriter, err error) {
 	http.Error(rw, err.Error(), http.StatusInternalServerError)
 }
 
+var (
+	writeConfigsFn = writeConfigs
+	closeShareFn   = closeShare
+	deleteUserFn   = deleteUser
+	removeAllFn    = os.RemoveAll
+)
+
 // apply pushes the saved state to Samba and Avahi.
 func (w *web) apply(st *State) error {
-	if err := writeConfigs(st); err != nil {
+	if err := writeConfigsFn(st); err != nil {
 		return err
 	}
 	w.sup.reload()
@@ -457,6 +464,7 @@ func (w *web) updateRepo(rw http.ResponseWriter, r *http.Request) {
 func (w *web) deleteRepo(rw http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	wipe := r.FormValue("wipe") == "on"
+	var users []string
 	st, err := w.store.Update(func(st *State) error {
 		repo := st.Repo(name)
 		if repo == nil {
@@ -465,10 +473,9 @@ func (w *web) deleteRepo(rw http.ResponseWriter, r *http.Request) {
 		if r.FormValue("confirm") != name {
 			return errors.New("type the repository name to confirm deletion")
 		}
-		for _, c := range repo.Credentials {
-			if err := deleteUser(c.Username); err != nil {
-				log.Printf("delete user %s: %v", c.Username, err)
-			}
+		users = make([]string, len(repo.Credentials))
+		for i, c := range repo.Credentials {
+			users[i] = c.Username
 		}
 		for i, rr := range st.Repos {
 			if rr == repo {
@@ -486,19 +493,30 @@ func (w *web) deleteRepo(rw http.ResponseWriter, r *http.Request) {
 		w.renderRepo(rw, r, http.StatusBadRequest, err.Error(), nil)
 		return
 	}
-	closeShare(name)
+	defer w.stats.refresh()
 	if err := w.apply(st); err != nil {
 		w.fail(rw, err)
 		return
 	}
-	if wipe {
-		// name was validated when the repo was created, so this stays inside backupsDir.
-		if err := os.RemoveAll(repoPath(name)); err != nil {
-			w.fail(rw, err)
-			return
+	closeShareFn(name)
+	var errs []error
+	for _, u := range users {
+		if err := deleteUserFn(u); err != nil {
+			errs = append(errs, fmt.Errorf("delete user %s: %w", u, err))
 		}
 	}
-	w.stats.refresh()
+	if wipe {
+		// Always honor wipe once the repo is removed from state.json and closed in smbd;
+		// leaving the directory behind would leave no UI to delete it and would expose
+		// old backup data if a same-name repository is created later.
+		if err := removeAllFn(repoPath(name)); err != nil {
+			errs = append(errs, fmt.Errorf("delete backup data %s: %w", repoPath(name), err))
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		w.fail(rw, err)
+		return
+	}
 	http.Redirect(rw, r, "/", http.StatusSeeOther)
 }
 
@@ -618,14 +636,13 @@ func (w *web) toggleCredential(rw http.ResponseWriter, r *http.Request) {
 
 func (w *web) deleteCredential(rw http.ResponseWriter, r *http.Request) {
 	name, username := r.PathValue("name"), r.PathValue("user")
+	var deletedUser string
 	ok := w.updateRepoWith(rw, r, func(_ *State, repo *Repo) error {
 		c, err := findCredential(repo, username)
 		if err != nil {
 			return err
 		}
-		if err := deleteUser(c.Username); err != nil {
-			log.Printf("delete user %s: %v", c.Username, err)
-		}
+		deletedUser = c.Username
 		for i, cc := range repo.Credentials {
 			if cc == c {
 				repo.Credentials = append(repo.Credentials[:i], repo.Credentials[i+1:]...)
@@ -637,7 +654,11 @@ func (w *web) deleteCredential(rw http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	closeShare(name)
+	closeShareFn(name)
+	if err := deleteUserFn(deletedUser); err != nil {
+		w.fail(rw, fmt.Errorf("delete user %s: %w", deletedUser, err))
+		return
+	}
 	http.Redirect(rw, r, "/repos/"+name, http.StatusSeeOther) //nolint:gosec // same-origin path to an existing repo
 }
 
