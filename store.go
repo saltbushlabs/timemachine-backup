@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -86,6 +87,11 @@ type Store struct {
 func (s *Store) Get() (*State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := s.flock(syscall.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	return s.load()
 }
 
@@ -95,6 +101,11 @@ func (s *Store) Get() (*State, error) {
 func (s *Store) Update(fn func(*State) error) (*State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := s.flock(syscall.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	st, err := s.load()
 	if err != nil {
 		return nil, err
@@ -112,6 +123,33 @@ func (s *Store) Update(fn func(*State) error) (*State, error) {
 	return st, nil
 }
 
+// flock acquires a cross-process advisory lock on a sibling lock file.
+// The lock file is intentionally never removed so concurrent openers lock the same inode.
+func (s *Store) flock(how int) (func(), error) {
+	f, err := os.OpenFile(s.path+".lock", os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // lock path is derived from Store.path, not user input
+	if err != nil {
+		return nil, err
+	}
+	fd := int(f.Fd()) //nolint:gosec // file descriptor fits in int
+	if err := flockFD(fd, how); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = flockFD(fd, syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+func flockFD(fd, how int) error {
+	for {
+		err := syscall.Flock(fd, how)
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
+
 func (s *Store) load() (*State, error) {
 	b, err := os.ReadFile(s.path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -123,6 +161,9 @@ func (s *Store) load() (*State, error) {
 	var st State
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, err
+	}
+	if st.NextUID < firstUID {
+		st.NextUID = firstUID
 	}
 	return &st, nil
 }
