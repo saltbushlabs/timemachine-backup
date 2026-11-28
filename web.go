@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"html/template"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -106,7 +108,18 @@ func (w *web) routes() http.Handler {
 	auth.HandleFunc("POST /repos/{name}/credentials/{user}/toggle", w.toggleCredential)
 	auth.HandleFunc("POST /repos/{name}/credentials/{user}/delete", w.deleteCredential)
 	mux.Handle("/", w.requireAuth(auth))
-	return mux
+	return securityHeaders(http.NewCrossOriginProtection().Handler(mux))
+}
+
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		h := rw.Header()
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Content-Security-Policy", "frame-ancestors 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "same-origin")
+		next.ServeHTTP(rw, r)
+	})
 }
 
 func (w *web) render(rw http.ResponseWriter, page string, status int, d pageData) {
@@ -223,6 +236,34 @@ func (w *web) startSession(rw http.ResponseWriter, r *http.Request, admin *Admin
 	setSessionCookie(rw, r, token, int(sessionTTL.Seconds()))
 }
 
+// isTrustedProxy reports whether remoteAddr is a loopback or private address
+// (e.g. a reverse proxy on the same host, Docker bridge, or LAN).
+func isTrustedProxy(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return addr.IsLoopback() || addr.IsPrivate()
+}
+
+// requestIsHTTPS reports whether the client connection used HTTPS, either
+// directly via TLS or via X-Forwarded-Proto from a loopback or private proxy.
+func requestIsHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !isTrustedProxy(r.RemoteAddr) {
+		return false
+	}
+	proto, _, _ := strings.Cut(r.Header.Get("X-Forwarded-Proto"), ",")
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
+}
+
 // setSessionCookie sets or (with maxAge < 0) clears the session cookie.
 // SameSite=Strict keeps other sites from submitting our forms with it. Secure
 // is set only when the request arrived over HTTPS, because the UI is usually
@@ -231,7 +272,7 @@ func setSessionCookie(rw http.ResponseWriter, r *http.Request, value string, max
 	http.SetCookie(rw, &http.Cookie{ //nolint:gosec // Secure depends on the request scheme, see above
 		Name: sessionCookie, Value: value, Path: "/", MaxAge: maxAge,
 		HttpOnly: true, SameSite: http.SameSiteStrictMode,
-		Secure: r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+		Secure: requestIsHTTPS(r),
 	})
 }
 
