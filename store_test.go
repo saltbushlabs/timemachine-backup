@@ -38,18 +38,59 @@ func TestStoreGetNonexistent(t *testing.T) {
 }
 
 func TestStoreLoadNormalizesNextUID(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "state.json")
-	if err := os.WriteFile(path, []byte(`{"next_uid": 100, "repos": []}`), 0o600); err != nil {
-		t.Fatalf("WriteFile() error = %v", err)
-	}
+	t.Run("clamps below firstUID", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "state.json")
+		if err := os.WriteFile(path, []byte(`{"next_uid": 100, "repos": []}`), 0o600); err != nil {
+			t.Fatalf("WriteFile() error = %v", err)
+		}
+		s := &Store{path: path}
+
+		st, err := s.Get()
+		if err != nil {
+			t.Fatalf("Get() error = %v", err)
+		}
+		if st.NextUID != firstUID {
+			t.Fatalf("NextUID = %d, want %d", st.NextUID, firstUID)
+		}
+	})
+
+	t.Run("advances past existing credential UIDs", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "state.json")
+		data := `{"next_uid": 0, "repos": [{"name": "mac", "credentials": [{"username": "alice", "uid": 20005}]}]}`
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatalf("WriteFile() error = %v", err)
+		}
+		s := &Store{path: path}
+
+		st, err := s.Get()
+		if err != nil {
+			t.Fatalf("Get() error = %v", err)
+		}
+		if st.NextUID != 20006 {
+			t.Fatalf("NextUID = %d, want 20006", st.NextUID)
+		}
+	})
+}
+
+func TestStoreUpdateWithRollbackOnWriteError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
 	s := &Store{path: path}
 
-	st, err := s.Get()
-	if err != nil {
-		t.Fatalf("Get() error = %v", err)
+	rolledBack := false
+	_, err := s.UpdateWithRollback(func(st *State) (func(), error) {
+		st.NextUID++
+		// Create a directory at s.path so os.Rename in writeAtomic fails with EISDIR even as root.
+		if err := os.Mkdir(path, 0o700); err != nil {
+			return nil, err
+		}
+		return func() { rolledBack = true }, nil
+	})
+	if err == nil {
+		t.Fatal("UpdateWithRollback() error = nil, want write failure")
 	}
-	if st.NextUID != firstUID {
-		t.Fatalf("NextUID = %d, want %d", st.NextUID, firstUID)
+	if !rolledBack {
+		t.Fatal("rollback was not called when writeAtomic failed")
 	}
 }
 

@@ -491,25 +491,53 @@ func passwordOrGenerate(pw string) (string, error) {
 func (w *web) createCredential(rw http.ResponseWriter, r *http.Request) {
 	username := r.FormValue("username")
 	var password string
-	ok := w.updateRepoWith(rw, r, func(st *State, repo *Repo) error {
+	var fnErr error
+	st, err := w.store.UpdateWithRollback(func(st *State) (func(), error) {
+		repo := st.Repo(r.PathValue("name"))
+		if repo == nil {
+			fnErr = errNotFound
+			return nil, errNotFound
+		}
 		if err := validateUsername(st, username); err != nil {
-			return err
+			fnErr = err
+			return nil, err
 		}
 		var err error
 		if password, err = passwordOrGenerate(r.FormValue("password")); err != nil {
-			return err
+			fnErr = err
+			return nil, err
 		}
 		c, err := createCredential(st, username, password)
 		if err != nil {
-			return err
+			fnErr = err
+			return nil, err
 		}
 		c.Created = time.Now()
 		repo.Credentials = append(repo.Credentials, c)
-		return nil
+		rollback := func() {
+			if errDel := deleteUser(username); errDel != nil {
+				log.Printf("rollback user %s: %v", username, errDel) //nolint:gosec // username is validated
+			}
+		}
+		return rollback, nil
 	})
-	if ok {
-		w.renderRepo(rw, r, http.StatusOK, "", newSecret(w.hostname, r.PathValue("name"), username, password))
+	if errors.Is(err, errNotFound) {
+		http.NotFound(rw, r)
+		return
 	}
+	if err != nil {
+		if fnErr != nil {
+			w.renderRepo(rw, r, http.StatusBadRequest, err.Error(), nil)
+			return
+		}
+		w.fail(rw, err)
+		return
+	}
+	if err := w.apply(st); err != nil {
+		w.fail(rw, err)
+		return
+	}
+	w.renderRepo(rw, r, http.StatusOK, "", newSecret(w.hostname, r.PathValue("name"), username, password))
 }
 
 func findCredential(repo *Repo, username string) (*Credential, error) {

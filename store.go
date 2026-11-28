@@ -99,6 +99,14 @@ func (s *Store) Get() (*State, error) {
 // The lock is held throughout, so fn may perform side effects that must not
 // interleave with other updates (creating system users, etc.).
 func (s *Store) Update(fn func(*State) error) (*State, error) {
+	return s.UpdateWithRollback(func(st *State) (func(), error) {
+		return nil, fn(st)
+	})
+}
+
+// UpdateWithRollback is like Update, except fn may return a rollback function
+// that is invoked while still holding the lock if saving the updated state fails.
+func (s *Store) UpdateWithRollback(fn func(*State) (rollback func(), err error)) (*State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	unlock, err := s.flock(syscall.LOCK_EX)
@@ -110,14 +118,21 @@ func (s *Store) Update(fn func(*State) error) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := fn(st); err != nil {
+	rollback, err := fn(st)
+	if err != nil {
 		return nil, err
 	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
+		if rollback != nil {
+			rollback()
+		}
 		return nil, err
 	}
 	if err := writeAtomic(s.path, b, 0o600); err != nil {
+		if rollback != nil {
+			rollback()
+		}
 		return nil, err
 	}
 	return st, nil
@@ -162,8 +177,16 @@ func (s *Store) load() (*State, error) {
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, err
 	}
-	if st.NextUID < firstUID {
-		st.NextUID = firstUID
+	minUID := firstUID
+	for _, r := range st.Repos {
+		for _, c := range r.Credentials {
+			if c.UID >= minUID {
+				minUID = c.UID + 1
+			}
+		}
+	}
+	if st.NextUID < minUID {
+		st.NextUID = minUID
 	}
 	return &st, nil
 }
