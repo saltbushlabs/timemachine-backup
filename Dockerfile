@@ -7,7 +7,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /timemachine .
 
 FROM debian:trixie-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends samba samba-vfs-modules avahi-daemon tini \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends samba samba-vfs-modules avahi-daemon tini \
  && rm -rf /var/lib/apt/lists/* /etc/avahi/services/* \
  && groupadd -g 1000 tmbackup \
  && useradd -u 1000 -g 1000 -M -d /nonexistent -s /usr/sbin/nologin tmbackup

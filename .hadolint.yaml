@@ -1,4 +1,7 @@
 ignored:
+  # apt-get upgrade is required to install Debian security updates in the base
+  # image so Trivy scans pass.
+  - DL3005
   # Debian security updates replace exact versions; pinning breaks rebuilds.
   # Trivy scans the resulting image instead.
   - DL3008
