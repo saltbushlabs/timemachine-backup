@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -86,6 +87,11 @@ type Store struct {
 func (s *Store) Get() (*State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := s.flock(syscall.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	return s.load()
 }
 
@@ -93,23 +99,70 @@ func (s *Store) Get() (*State, error) {
 // The lock is held throughout, so fn may perform side effects that must not
 // interleave with other updates (creating system users, etc.).
 func (s *Store) Update(fn func(*State) error) (*State, error) {
+	return s.UpdateWithRollback(func(st *State) (func(), error) {
+		return nil, fn(st)
+	})
+}
+
+// UpdateWithRollback is like Update, except fn may return a rollback function
+// that is invoked while still holding the lock if saving the updated state fails.
+func (s *Store) UpdateWithRollback(fn func(*State) (rollback func(), err error)) (*State, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unlock, err := s.flock(syscall.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	st, err := s.load()
 	if err != nil {
 		return nil, err
 	}
-	if err := fn(st); err != nil {
+	rollback, err := fn(st)
+	if err != nil {
 		return nil, err
 	}
 	b, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
+		if rollback != nil {
+			rollback()
+		}
 		return nil, err
 	}
 	if err := writeAtomic(s.path, b, 0o600); err != nil {
+		if rollback != nil {
+			rollback()
+		}
 		return nil, err
 	}
 	return st, nil
+}
+
+// flock acquires a cross-process advisory lock on a sibling lock file.
+// The lock file is intentionally never removed so concurrent openers lock the same inode.
+func (s *Store) flock(how int) (func(), error) {
+	f, err := os.OpenFile(s.path+".lock", os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // lock path is derived from Store.path, not user input
+	if err != nil {
+		return nil, err
+	}
+	fd := int(f.Fd()) //nolint:gosec // file descriptor fits in int
+	if err := flockFD(fd, how); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = flockFD(fd, syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+func flockFD(fd, how int) error {
+	for {
+		err := syscall.Flock(fd, how)
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
 }
 
 func (s *Store) load() (*State, error) {
@@ -123,6 +176,17 @@ func (s *Store) load() (*State, error) {
 	var st State
 	if err := json.Unmarshal(b, &st); err != nil {
 		return nil, err
+	}
+	minUID := firstUID
+	for _, r := range st.Repos {
+		for _, c := range r.Credentials {
+			if c.UID >= minUID {
+				minUID = c.UID + 1
+			}
+		}
+	}
+	if st.NextUID < minUID {
+		st.NextUID = minUID
 	}
 	return &st, nil
 }
