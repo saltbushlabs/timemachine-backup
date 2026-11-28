@@ -18,8 +18,9 @@ import (
 func newAuthedTestWeb(t *testing.T, repos ...*Repo) (*Store, http.Handler, *http.Cookie) {
 	t.Helper()
 	store := &Store{path: filepath.Join(t.TempDir(), "state.json")}
+	admin := &Admin{Username: "admin", Salt: []byte("salt"), Hash: []byte("hash")}
 	if _, err := store.Update(func(st *State) error {
-		st.Admin = &Admin{Username: "admin", Salt: []byte("salt"), Hash: []byte("hash")}
+		st.Admin = admin
 		st.Repos = repos
 		return nil
 	}); err != nil {
@@ -28,7 +29,7 @@ func newAuthedTestWeb(t *testing.T, repos ...*Repo) (*Store, http.Handler, *http
 	w := newWeb(store, newSupervisor(), newStatsCache(), "tm-test")
 	const tok = "test-session-token"
 	w.mu.Lock()
-	w.sessions[tok] = time.Now().Add(time.Hour)
+	w.sessions[tok] = session{exp: time.Now().Add(time.Hour), adminID: adminIdentity(admin)}
 	w.mu.Unlock()
 	cookie := &http.Cookie{
 		Name:     sessionCookie,
