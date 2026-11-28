@@ -29,6 +29,11 @@ const (
 	pbkdf2Iter    = 600_000
 )
 
+type session struct {
+	exp     time.Time
+	adminID [32]byte
+}
+
 type web struct {
 	store    *Store
 	sup      *supervisor
@@ -37,7 +42,7 @@ type web struct {
 	pages    map[string]*template.Template
 
 	mu       sync.Mutex
-	sessions map[string]time.Time
+	sessions map[string]session
 }
 
 type repoView struct {
@@ -73,7 +78,7 @@ func newWeb(store *Store, sup *supervisor, stats *statsCache, hostname string) *
 		pages[p] = template.Must(template.New("layout.html").Funcs(funcs).
 			ParseFS(templateFS, "templates/layout.html", "templates/"+p+".html"))
 	}
-	return &web{store: store, sup: sup, stats: stats, hostname: hostname, pages: pages, sessions: map[string]time.Time{}}
+	return &web{store: store, sup: sup, stats: stats, hostname: hostname, pages: pages, sessions: map[string]session{}}
 }
 
 func (w *web) routes() http.Handler {
@@ -143,6 +148,16 @@ func hashPassword(pw string, salt []byte) []byte {
 	return h
 }
 
+func adminIdentity(a *Admin) [32]byte {
+	b := make([]byte, 0, len(a.Username)+1+len(a.Salt)+1+len(a.Hash))
+	b = append(b, a.Username...)
+	b = append(b, 0)
+	b = append(b, a.Salt...)
+	b = append(b, 0)
+	b = append(b, a.Hash...)
+	return sha256.Sum256(b)
+}
+
 func (w *web) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		st, err := w.store.Get()
@@ -154,7 +169,7 @@ func (w *web) requireAuth(next http.Handler) http.Handler {
 			http.Redirect(rw, r, "/setup", http.StatusSeeOther)
 			return
 		}
-		if !w.validSession(r) {
+		if !w.validSession(r, st.Admin) {
 			http.Redirect(rw, r, "/login", http.StatusSeeOther)
 			return
 		}
@@ -162,31 +177,36 @@ func (w *web) requireAuth(next http.Handler) http.Handler {
 	})
 }
 
-func (w *web) validSession(r *http.Request) bool {
+func (w *web) validSession(r *http.Request, admin *Admin) bool {
+	if admin == nil {
+		return false
+	}
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
 		return false
 	}
+	want := adminIdentity(admin)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	exp, ok := w.sessions[c.Value]
-	if !ok || time.Now().After(exp) {
+	s, ok := w.sessions[c.Value]
+	if !ok || time.Now().After(s.exp) || subtle.ConstantTimeCompare(s.adminID[:], want[:]) != 1 {
 		delete(w.sessions, c.Value)
 		return false
 	}
 	return true
 }
 
-func (w *web) startSession(rw http.ResponseWriter, r *http.Request) {
+func (w *web) startSession(rw http.ResponseWriter, r *http.Request, admin *Admin) {
 	token := rand.Text()
+	id := adminIdentity(admin)
 	w.mu.Lock()
 	now := time.Now()
-	for t, exp := range w.sessions {
-		if now.After(exp) {
+	for t, s := range w.sessions {
+		if now.After(s.exp) {
 			delete(w.sessions, t)
 		}
 	}
-	w.sessions[token] = now.Add(sessionTTL)
+	w.sessions[token] = session{exp: now.Add(sessionTTL), adminID: id}
 	w.mu.Unlock()
 	setSessionCookie(rw, r, token, int(sessionTTL.Seconds()))
 }
@@ -218,7 +238,7 @@ func (w *web) setupPage(rw http.ResponseWriter, r *http.Request) {
 
 func (w *web) setup(rw http.ResponseWriter, r *http.Request) {
 	username, pw := r.FormValue("username"), r.FormValue("password")
-	_, err := w.store.Update(func(st *State) error {
+	st, err := w.store.Update(func(st *State) error {
 		if st.Admin != nil {
 			return errors.New("admin already configured")
 		}
@@ -240,7 +260,10 @@ func (w *web) setup(rw http.ResponseWriter, r *http.Request) {
 		w.render(rw, "setup", http.StatusBadRequest, pageData{Title: "Set up admin", Error: err.Error()})
 		return
 	}
-	w.startSession(rw, r)
+	w.mu.Lock()
+	clear(w.sessions)
+	w.mu.Unlock()
+	w.startSession(rw, r, st.Admin)
 	http.Redirect(rw, r, "/", http.StatusSeeOther)
 }
 
@@ -265,7 +288,7 @@ func (w *web) login(rw http.ResponseWriter, r *http.Request) {
 		w.render(rw, "login", http.StatusUnauthorized, pageData{Title: "Log in", Error: "Invalid username or password"})
 		return
 	}
-	w.startSession(rw, r)
+	w.startSession(rw, r, st.Admin)
 	http.Redirect(rw, r, "/", http.StatusSeeOther)
 }
 
