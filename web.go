@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -31,6 +32,15 @@ const (
 	sessionCookie = "tm_session"
 	sessionTTL    = 12 * time.Hour
 	pbkdf2Iter    = 600_000
+
+	maxFormBytes      = 64 << 10
+	maxConcurrentAuth = 4
+
+	loginMaxFailures  = 5
+	loginBaseCooldown = 2 * time.Second
+	loginMaxCooldown  = 15 * time.Minute
+	loginEntryTTL     = time.Hour
+	loginMaxEntries   = 4096
 )
 
 type session struct {
@@ -44,6 +54,9 @@ type web struct {
 	stats    *statsCache
 	hostname string
 	pages    map[string]*template.Template
+
+	limiter *loginLimiter
+	authSem chan struct{}
 
 	mu       sync.Mutex
 	sessions map[string]session
@@ -88,7 +101,16 @@ func newWeb(store *Store, sup *supervisor, stats *statsCache, hostname string) *
 		pages[p] = template.Must(template.New("layout.html").Funcs(funcs).
 			ParseFS(templateFS, "templates/layout.html", "templates/"+p+".html"))
 	}
-	return &web{store: store, sup: sup, stats: stats, hostname: shortHostname(hostname), pages: pages, sessions: map[string]session{}}
+	return &web{
+		store:    store,
+		sup:      sup,
+		stats:    stats,
+		hostname: shortHostname(hostname),
+		pages:    pages,
+		limiter:  newLoginLimiter(),
+		authSem:  make(chan struct{}, maxConcurrentAuth),
+		sessions: map[string]session{},
+	}
 }
 
 func (w *web) routes() http.Handler {
@@ -147,6 +169,7 @@ var (
 	renameFn       = os.Rename
 	removeAllFn    = os.RemoveAll
 	repoPathFn     = repoPath
+	hashPasswordFn = hashPassword
 )
 
 // apply pushes the saved state to Samba and Avahi.
@@ -294,8 +317,190 @@ func (w *web) setupPage(rw http.ResponseWriter, r *http.Request) {
 	w.render(rw, "setup", http.StatusOK, pageData{Title: "Set up admin"})
 }
 
+type loginAttempt struct {
+	failures     int
+	blockedUntil time.Time
+	lastSeen     time.Time
+}
+
+type loginLimiter struct {
+	mu           sync.Mutex
+	entries      map[string]loginAttempt
+	maxFailures  int
+	baseCooldown time.Duration
+	maxCooldown  time.Duration
+	entryTTL     time.Duration
+	maxEntries   int
+	now          func() time.Time
+}
+
+func newLoginLimiter() *loginLimiter {
+	return &loginLimiter{
+		entries:      map[string]loginAttempt{},
+		maxFailures:  loginMaxFailures,
+		baseCooldown: loginBaseCooldown,
+		maxCooldown:  loginMaxCooldown,
+		entryTTL:     loginEntryTTL,
+		maxEntries:   loginMaxEntries,
+		now:          time.Now,
+	}
+}
+
+func (l *loginLimiter) allow(ip string) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := l.now()
+	e, ok := l.entries[ip]
+	if !ok {
+		return 0
+	}
+	if now.Before(e.blockedUntil) {
+		return e.blockedUntil.Sub(now)
+	}
+	if now.Sub(e.lastSeen) >= l.entryTTL {
+		delete(l.entries, ip)
+	}
+	return 0
+}
+
+func (l *loginLimiter) recordFailure(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	now := l.now()
+	e, ok := l.entries[ip]
+	if ok && now.Sub(e.lastSeen) >= l.entryTTL && !now.Before(e.blockedUntil) {
+		e = loginAttempt{}
+		ok = false
+	}
+	if !ok && len(l.entries) >= l.maxEntries {
+		l.pruneLocked(now)
+		if len(l.entries) >= l.maxEntries {
+			l.evictOneLocked(now)
+		}
+	}
+
+	e.failures++
+	e.lastSeen = now
+	if e.failures >= l.maxFailures {
+		cooldown := l.baseCooldown
+		for range e.failures - l.maxFailures {
+			if cooldown >= l.maxCooldown/2 {
+				cooldown = l.maxCooldown
+				break
+			}
+			cooldown *= 2
+		}
+		if cooldown > l.maxCooldown {
+			cooldown = l.maxCooldown
+		}
+		e.blockedUntil = now.Add(cooldown)
+	}
+	l.entries[ip] = e
+}
+
+func (l *loginLimiter) recordSuccess(ip string) {
+	l.mu.Lock()
+	delete(l.entries, ip)
+	l.mu.Unlock()
+}
+
+func (l *loginLimiter) resetAll() {
+	l.mu.Lock()
+	clear(l.entries)
+	l.mu.Unlock()
+}
+
+func (l *loginLimiter) pruneLocked(now time.Time) {
+	for k, e := range l.entries {
+		if now.Sub(e.lastSeen) >= l.entryTTL && !now.Before(e.blockedUntil) {
+			delete(l.entries, k)
+		}
+	}
+}
+
+func (l *loginLimiter) evictOneLocked(now time.Time) {
+	var (
+		victim         string
+		victimFound    bool
+		victimBlocked  bool
+		victimLastSeen time.Time
+	)
+	for k, e := range l.entries {
+		blocked := now.Before(e.blockedUntil)
+		if !victimFound ||
+			(victimBlocked && !blocked) ||
+			(victimBlocked == blocked && e.lastSeen.Before(victimLastSeen)) {
+			victim = k
+			victimFound = true
+			victimBlocked = blocked
+			victimLastSeen = e.lastSeen
+		}
+	}
+	if victimFound {
+		delete(l.entries, victim)
+	}
+}
+
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func parseAuthForm(rw http.ResponseWriter, r *http.Request) bool {
+	if r.Body != nil {
+		r.Body = http.MaxBytesReader(rw, r.Body, maxFormBytes)
+	}
+	if err := r.ParseForm(); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(rw, "request body too large", http.StatusRequestEntityTooLarge)
+			return false
+		}
+		http.Error(rw, "invalid form data", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func (w *web) writeRateLimited(rw http.ResponseWriter, retryAfter time.Duration) {
+	secs := (retryAfter + time.Second - 1) / time.Second
+	if secs < 1 {
+		secs = 1
+	}
+	rw.Header().Set("Retry-After", strconv.FormatInt(int64(secs), 10))
+	w.render(rw, "login", http.StatusTooManyRequests, pageData{
+		Title: "Log in",
+		Error: fmt.Sprintf("Too many failed login attempts. Try again in %d seconds.", secs),
+	})
+}
+
+func (w *web) checkPassword(ctx context.Context, ip, pw string, salt, wantHash []byte) (bool, time.Duration, error) {
+	if len(pw) > maxPasswordBytes {
+		return false, 0, nil
+	}
+	select {
+	case w.authSem <- struct{}{}:
+	case <-ctx.Done():
+		return false, 0, ctx.Err()
+	}
+	defer func() { <-w.authSem }()
+
+	if wait := w.limiter.allow(ip); wait > 0 {
+		return false, wait, nil
+	}
+	got := hashPasswordFn(pw, salt)
+	return subtle.ConstantTimeCompare(got, wantHash) == 1, 0, nil
+}
+
 func (w *web) setup(rw http.ResponseWriter, r *http.Request) {
-	username, pw := r.FormValue("username"), r.FormValue("password")
+	if !parseAuthForm(rw, r) {
+		return
+	}
+	username, pw, confirm := r.FormValue("username"), r.FormValue("password"), r.FormValue("confirm")
 	st, err := w.store.Update(func(st *State) error {
 		if st.Admin != nil {
 			return errors.New("admin already configured")
@@ -306,12 +511,12 @@ func (w *web) setup(rw http.ResponseWriter, r *http.Request) {
 		if err := validatePassword(pw); err != nil {
 			return err
 		}
-		if pw != r.FormValue("confirm") {
+		if pw != confirm {
 			return errors.New("passwords do not match")
 		}
 		salt := make([]byte, 16)
 		_, _ = rand.Read(salt) // crypto/rand.Read never fails
-		st.Admin = &Admin{Username: username, Salt: salt, Hash: hashPassword(pw, salt)}
+		st.Admin = &Admin{Username: username, Salt: salt, Hash: hashPasswordFn(pw, salt)}
 		return nil
 	})
 	if err != nil {
@@ -321,6 +526,7 @@ func (w *web) setup(rw http.ResponseWriter, r *http.Request) {
 	w.mu.Lock()
 	clear(w.sessions)
 	w.mu.Unlock()
+	w.limiter.resetAll()
 	w.startSession(rw, r, st.Admin)
 	http.Redirect(rw, r, "/", http.StatusSeeOther)
 }
@@ -339,13 +545,31 @@ func (w *web) login(rw http.ResponseWriter, r *http.Request) {
 		http.Redirect(rw, r, "/setup", http.StatusSeeOther)
 		return
 	}
-	userOK := subtle.ConstantTimeCompare([]byte(r.FormValue("username")), []byte(st.Admin.Username)) == 1
-	pwOK := subtle.ConstantTimeCompare(hashPassword(r.FormValue("password"), st.Admin.Salt), st.Admin.Hash) == 1
+	ip := clientIP(r)
+	if retryAfter := w.limiter.allow(ip); retryAfter > 0 {
+		w.writeRateLimited(rw, retryAfter)
+		return
+	}
+	if !parseAuthForm(rw, r) {
+		return
+	}
+	username, pw := r.FormValue("username"), r.FormValue("password")
+	userOK := subtle.ConstantTimeCompare([]byte(username), []byte(st.Admin.Username)) == 1
+	pwOK, retryAfter, err := w.checkPassword(r.Context(), ip, pw, st.Admin.Salt, st.Admin.Hash)
+	if err != nil {
+		http.Error(rw, "service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if retryAfter > 0 {
+		w.writeRateLimited(rw, retryAfter)
+		return
+	}
 	if !userOK || !pwOK {
-		time.Sleep(time.Second) // slow down guessing
+		w.limiter.recordFailure(ip)
 		w.render(rw, "login", http.StatusUnauthorized, pageData{Title: "Log in", Error: "Invalid username or password"})
 		return
 	}
+	w.limiter.recordSuccess(ip)
 	w.startSession(rw, r, st.Admin)
 	http.Redirect(rw, r, "/", http.StatusSeeOther)
 }
