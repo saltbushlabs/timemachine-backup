@@ -596,8 +596,9 @@ func findCredential(repo *Repo, username string) (*Credential, error) {
 }
 
 func (w *web) resetCredential(rw http.ResponseWriter, r *http.Request) {
-	username := r.PathValue("user")
+	name, username := r.PathValue("name"), r.PathValue("user")
 	var password string
+	var wasEnabled bool
 	ok := w.updateRepoWith(rw, r, func(_ *State, repo *Repo) error {
 		c, err := findCredential(repo, username)
 		if err != nil {
@@ -613,10 +614,14 @@ func (w *web) resetCredential(rw http.ResponseWriter, r *http.Request) {
 		if !c.Enabled {
 			return setSambaEnabledFn(username, false)
 		}
+		wasEnabled = true
 		return nil
 	})
 	if ok {
-		w.renderRepo(rw, r, http.StatusOK, "", newSecret(w.hostname, r.PathValue("name"), username, password))
+		if wasEnabled {
+			closeShareFn(name)
+		}
+		w.renderRepo(rw, r, http.StatusOK, "", newSecret(w.hostname, name, username, password))
 	}
 }
 
