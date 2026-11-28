@@ -570,20 +570,51 @@ func (w *web) resetCredential(rw http.ResponseWriter, r *http.Request) {
 func (w *web) toggleCredential(rw http.ResponseWriter, r *http.Request) {
 	name, username := r.PathValue("name"), r.PathValue("user")
 	disabled := false
-	ok := w.updateRepoWith(rw, r, func(_ *State, repo *Repo) error {
+	var fnErr error
+	st, err := w.store.UpdateWithRollback(func(st *State) (func(), error) {
+		repo := st.Repo(name)
+		if repo == nil {
+			fnErr = errNotFound
+			return nil, errNotFound
+		}
 		c, err := findCredential(repo, username)
 		if err != nil {
-			return err
+			fnErr = err
+			return nil, err
 		}
-		c.Enabled = !c.Enabled
+		prevEnabled := c.Enabled
+		nextEnabled := !prevEnabled
+		if err := setSambaEnabledFn(c.Username, nextEnabled); err != nil {
+			fnErr = err
+			return nil, err
+		}
+		c.Enabled = nextEnabled
 		disabled = !c.Enabled
-		return nil
+		rollback := func() {
+			if errRollback := setSambaEnabledFn(c.Username, prevEnabled); errRollback != nil {
+				log.Printf("rollback samba enabled %s: %v", c.Username, errRollback) //nolint:gosec // username is validated
+			}
+		}
+		return rollback, nil
 	})
-	if !ok {
+	if errors.Is(err, errNotFound) {
+		http.NotFound(rw, r)
+		return
+	}
+	if err != nil {
+		if fnErr != nil {
+			w.renderRepo(rw, r, http.StatusBadRequest, err.Error(), nil)
+			return
+		}
+		w.fail(rw, err)
+		return
+	}
+	if err := w.apply(st); err != nil {
+		w.fail(rw, err)
 		return
 	}
 	if disabled {
-		closeShare(name)
+		closeShareFn(name)
 	}
 	http.Redirect(rw, r, "/repos/"+name, http.StatusSeeOther) //nolint:gosec // same-origin path to an existing repo
 }
