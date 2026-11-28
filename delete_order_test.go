@@ -63,10 +63,16 @@ func stubDeleteHooks(t *testing.T) {
 	origWrite := writeConfigsFn
 	origClose := closeShareFn
 	origDelete := deleteUserFn
+	origRemoveAll := removeAllFn
+	removeAllFn = func(path string) error {
+		t.Fatalf("unexpected removeAllFn(%q)", path)
+		return nil
+	}
 	t.Cleanup(func() {
 		writeConfigsFn = origWrite
 		closeShareFn = origClose
 		deleteUserFn = origDelete
+		removeAllFn = origRemoveAll
 	})
 }
 
@@ -148,6 +154,10 @@ func TestDeleteRepoDeleteUserFailure(t *testing.T) {
 		}
 		return nil
 	}
+	removeAllFn = func(path string) error {
+		events = append(events, "removeAll:"+path)
+		return nil
+	}
 
 	status, _, body := postForm(t, h, "/repos/macbook/delete", url.Values{
 		"confirm": {"macbook"},
@@ -165,6 +175,7 @@ func TestDeleteRepoDeleteUserFailure(t *testing.T) {
 		"closeShare:macbook",
 		"deleteUser:alice",
 		"deleteUser:bob",
+		"removeAll:" + repoPath("macbook"),
 	}
 	if !reflect.DeepEqual(events, want) {
 		t.Fatalf("call order = %v, want %v", events, want)
@@ -409,6 +420,27 @@ func TestDeleteUserRetryAndExitCodes(t *testing.T) {
 
 		if err := deleteUser("alice"); err != nil {
 			t.Fatalf("deleteUser() unexpected error for exit 6: %v", err)
+		}
+		if userdelCalls != 1 {
+			t.Fatalf("userdel calls = %d, want 1", userdelCalls)
+		}
+	})
+
+	t.Run("treats absent smbpasswd entry and userdel exit 6 as already deleted", func(t *testing.T) {
+		var userdelCalls int
+		runCmd = func(_ string, name string, _ ...string) error {
+			if name == "smbpasswd" {
+				return errors.New("smbpasswd: exit status 1: Failed to find entry for user alice.")
+			}
+			if name == "userdel" {
+				userdelCalls++
+				return makeExitError(t, userdelNotFoundExit)
+			}
+			return nil
+		}
+
+		if err := deleteUser("alice"); err != nil {
+			t.Fatalf("deleteUser() unexpected error when already absent: %v", err)
 		}
 		if userdelCalls != 1 {
 			t.Fatalf("userdel calls = %d, want 1", userdelCalls)

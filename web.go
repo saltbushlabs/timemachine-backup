@@ -118,6 +118,7 @@ var (
 	writeConfigsFn = writeConfigs
 	closeShareFn   = closeShare
 	deleteUserFn   = deleteUser
+	removeAllFn    = os.RemoveAll
 )
 
 // apply pushes the saved state to Samba and Avahi.
@@ -470,25 +471,23 @@ func (w *web) deleteRepo(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 	closeShareFn(name)
-	var delErrs []error
+	var errs []error
 	for _, u := range users {
 		if err := deleteUserFn(u); err != nil {
-			delErrs = append(delErrs, fmt.Errorf("delete user %s: %w", u, err))
+			errs = append(errs, fmt.Errorf("delete user %s: %w", u, err))
 		}
-	}
-	if err := errors.Join(delErrs...); err != nil {
-		// Abort before wiping backup data: state.json and shares.conf no longer
-		// expose the repo, and keeping the directory avoids racing with an smbd
-		// worker that still held a UID or destroying data on a partial failure.
-		w.fail(rw, err)
-		return
 	}
 	if wipe {
-		// name was validated when the repo was created, so this stays inside backupsDir.
-		if err := os.RemoveAll(repoPath(name)); err != nil {
-			w.fail(rw, err)
-			return
+		// Always honor wipe once the repo is removed from state.json and closed in smbd;
+		// leaving the directory behind would leave no UI to delete it and would expose
+		// old backup data if a same-name repository is created later.
+		if err := removeAllFn(repoPath(name)); err != nil {
+			errs = append(errs, fmt.Errorf("delete backup data %s: %w", repoPath(name), err))
 		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		w.fail(rw, err)
+		return
 	}
 	http.Redirect(rw, r, "/", http.StatusSeeOther)
 }

@@ -116,6 +116,9 @@ var (
 // exist) is treated as already deleted so partial cleanups remain idempotent.
 func deleteUser(username string) error {
 	errSmb := runCmd("", "smbpasswd", "-x", username)
+	if errSmb != nil && strings.Contains(errSmb.Error(), "Failed to find entry for user") {
+		errSmb = nil
+	}
 
 	var errSys error
 	delay := userdelRetryDelay
