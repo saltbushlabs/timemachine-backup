@@ -27,6 +27,7 @@ func newAuthedTestWeb(t *testing.T, repos ...*Repo) (*Store, http.Handler, *http
 		t.Fatalf("seed store: %v", err)
 	}
 	w := newWeb(store, newSupervisor(), newStatsCache(), "tm-test")
+	t.Cleanup(w.wipeWG.Wait)
 	const tok = "test-session-token"
 	w.mu.Lock()
 	w.sessions[tok] = session{exp: time.Now().Add(time.Hour), adminID: adminIdentity(admin)}
@@ -64,7 +65,13 @@ func stubDeleteHooks(t *testing.T) {
 	origWrite := writeConfigsFn
 	origClose := closeShareFn
 	origDelete := deleteUserFn
+	origRename := renameFn
 	origRemoveAll := removeAllFn
+	origRepoPath := repoPathFn
+	renameFn = func(oldpath, newpath string) error {
+		t.Fatalf("unexpected renameFn(%q, %q)", oldpath, newpath)
+		return nil
+	}
 	removeAllFn = func(path string) error {
 		t.Fatalf("unexpected removeAllFn(%q)", path)
 		return nil
@@ -73,7 +80,9 @@ func stubDeleteHooks(t *testing.T) {
 		writeConfigsFn = origWrite
 		closeShareFn = origClose
 		deleteUserFn = origDelete
+		renameFn = origRename
 		removeAllFn = origRemoveAll
+		repoPathFn = origRepoPath
 	})
 }
 
@@ -155,8 +164,21 @@ func TestDeleteRepoDeleteUserFailure(t *testing.T) {
 		}
 		return nil
 	}
+	var trashPath string
+	renameFn = func(oldpath, newpath string) error {
+		if filepath.Dir(newpath) != filepath.Dir(oldpath) {
+			t.Errorf("renameFn newpath dir = %q, want %q", filepath.Dir(newpath), filepath.Dir(oldpath))
+		}
+		if !strings.HasPrefix(filepath.Base(newpath), deletingPrefix+"macbook-") {
+			t.Errorf("renameFn newpath base = %q, want prefix %q", filepath.Base(newpath), deletingPrefix+"macbook-")
+		}
+		trashPath = newpath
+		events = append(events, "rename:"+oldpath)
+		return nil
+	}
+	removed := make(chan string, 1)
 	removeAllFn = func(path string) error {
-		events = append(events, "removeAll:"+path)
+		removed <- path
 		return nil
 	}
 
@@ -176,10 +198,19 @@ func TestDeleteRepoDeleteUserFailure(t *testing.T) {
 		"closeShare:macbook",
 		"deleteUser:alice",
 		"deleteUser:bob",
-		"removeAll:" + repoPath("macbook"),
+		"rename:" + repoPath("macbook"),
 	}
 	if !reflect.DeepEqual(events, want) {
 		t.Fatalf("call order = %v, want %v", events, want)
+	}
+
+	select {
+	case gotRemoved := <-removed:
+		if gotRemoved != trashPath {
+			t.Fatalf("removeAllFn(%q), want %q", gotRemoved, trashPath)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for background removeAllFn")
 	}
 }
 

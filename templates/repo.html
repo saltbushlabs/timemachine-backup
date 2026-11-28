@@ -35,7 +35,7 @@
       <td>{{if .Enabled}}<span class="badge ok">enabled</span>{{else}}<span class="badge off">disabled</span>{{end}}</td>
       <td class="muted">{{.Created.Format "2006-01-02"}}</td>
       <td style="text-align:right;white-space:nowrap">
-        <form class="inline" method="post" action="/repos/{{$.Repo.Name}}/credentials/{{.Username}}/reset"><button class="secondary small">New password</button></form>
+        <form class="inline" method="post" action="/repos/{{$.Repo.Name}}/credentials/{{.Username}}/reset" onsubmit="return confirm('Generate a new password for {{.Username}}?')"><button class="secondary small">New password</button></form>
         <form class="inline" method="post" action="/repos/{{$.Repo.Name}}/credentials/{{.Username}}/toggle"><button class="secondary small">{{if .Enabled}}Disable{{else}}Enable{{end}}</button></form>
         <form class="inline" method="post" action="/repos/{{$.Repo.Name}}/credentials/{{.Username}}/delete" onsubmit="return confirm('Delete login {{.Username}}?')"><button class="danger small">Delete</button></form>
       </td>

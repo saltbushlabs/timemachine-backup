@@ -4,17 +4,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 const (
 	backupsDir       = "/backups"
+	deletingPrefix   = ".deleting-"
 	configDir        = "/config"
 	stateFile        = configDir + "/state.json"
 	sambaPrivateDir  = configDir + "/samba/private"
@@ -73,6 +77,7 @@ func serve() error {
 			return err
 		}
 	}
+	cleanupDeletingDirs(backupsDir)
 	if err := writeConfigs(st); err != nil {
 		return err
 	}
@@ -139,4 +144,37 @@ func resetAdmin() error {
 		fmt.Println("Admin account cleared. Open the web UI to set a new one.")
 	}
 	return err
+}
+
+// cleanupDeletingDirs scans dir for leftover ".deleting-*" entries from a
+// previously interrupted wipe and removes them in a background goroutine.
+func cleanupDeletingDirs(dir string) *sync.WaitGroup {
+	var wg sync.WaitGroup
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			log.Printf("cleanup %s: %v", dir, err)
+		}
+		return &wg
+	}
+	var targets []string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), deletingPrefix) {
+			targets = append(targets, filepath.Join(dir, e.Name()))
+		}
+	}
+	if len(targets) == 0 {
+		return &wg
+	}
+	removeAll := removeAllFn
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for _, target := range targets {
+			if err := removeAll(target); err != nil {
+				log.Printf("cleanup %s: %v", target, err)
+			}
+		}
+	}()
+	return &wg
 }
