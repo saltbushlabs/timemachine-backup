@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"time"
 )
 
 var (
@@ -95,7 +96,6 @@ var (
 	setSambaPasswordFn = setSambaPassword
 	setSambaEnabledFn  = setSambaEnabled
 	userLookupFn       = user.Lookup
-	closeShareFn       = closeShare
 	sharesConfPath     = sharesConf
 	avahiServicePath   = avahiServiceFile
 )
@@ -112,9 +112,52 @@ func setSambaEnabled(username string, enabled bool) error {
 	return run("", "smbpasswd", flag, username)
 }
 
+const (
+	userdelNotFoundExit = 6 // shadow userdel(8): specified user doesn't exist
+	userdelBusyExit     = 8 // shadow userdel(8): user currently used by a process
+	userdelMaxAttempts  = 5
+)
+
+var (
+	runCmd            = run
+	userdelRetryDelay = 50 * time.Millisecond
+)
+
+// deleteUser removes a credential from Samba's passdb and /etc/passwd.
+//
+// Because smbcontrol close-share tears down smbd worker processes
+// asynchronously, userdel may briefly fail with exit code 8 (user currently
+// used by a process) while a worker finishes exiting; we retry with
+// exponential backoff before returning the error. Exit code 6 (user does not
+// exist) is treated as already deleted so partial cleanups remain idempotent.
 func deleteUser(username string) error {
-	errSmb := run("", "smbpasswd", "-x", username)
-	errSys := run("", "userdel", username)
+	errSmb := runCmd("", "smbpasswd", "-x", username)
+	if errSmb != nil && strings.Contains(errSmb.Error(), "Failed to find entry for user") {
+		errSmb = nil
+	}
+
+	var errSys error
+	delay := userdelRetryDelay
+	for attempt := range userdelMaxAttempts {
+		errSys = runCmd("", "userdel", username)
+		if errSys == nil {
+			break
+		}
+		var exitErr *exec.ExitError
+		if errors.As(errSys, &exitErr) {
+			switch exitErr.ExitCode() {
+			case userdelNotFoundExit:
+				return errSmb
+			case userdelBusyExit:
+				if attempt+1 < userdelMaxAttempts {
+					time.Sleep(delay)
+					delay *= 2
+					continue
+				}
+			}
+		}
+		break
+	}
 	return errors.Join(errSmb, errSys)
 }
 
