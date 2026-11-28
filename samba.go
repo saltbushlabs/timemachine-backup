@@ -44,9 +44,14 @@ func validateUsername(st *State, name string) error {
 	return nil
 }
 
+const maxPasswordBytes = 128
+
 func validatePassword(pw string) error {
 	if len(pw) < 8 {
 		return errors.New("password must be at least 8 characters")
+	}
+	if len(pw) > maxPasswordBytes {
+		return fmt.Errorf("password must be at most %d bytes", maxPasswordBytes)
 	}
 	if strings.ContainsFunc(pw, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
 		return errors.New("password must not contain control characters")
