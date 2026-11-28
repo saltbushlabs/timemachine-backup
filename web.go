@@ -553,14 +553,21 @@ func (w *web) resetCredential(rw http.ResponseWriter, r *http.Request) {
 	username := r.PathValue("user")
 	var password string
 	ok := w.updateRepoWith(rw, r, func(_ *State, repo *Repo) error {
-		if _, err := findCredential(repo, username); err != nil {
+		c, err := findCredential(repo, username)
+		if err != nil {
 			return err
 		}
-		var err error
 		if password, err = passwordOrGenerate(r.FormValue("password")); err != nil {
 			return err
 		}
-		return setSambaPassword(username, password)
+		if err := setSambaPasswordFn(username, password); err != nil {
+			return err
+		}
+		// smbpasswd -s -a clears the [D] disabled flag on existing passdb entries.
+		if !c.Enabled {
+			return setSambaEnabledFn(username, false)
+		}
+		return nil
 	})
 	if ok {
 		w.renderRepo(rw, r, http.StatusOK, "", newSecret(w.hostname, r.PathValue("name"), username, password))

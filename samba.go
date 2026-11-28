@@ -92,11 +92,12 @@ func addSystemUser(c *Credential) error {
 }
 
 var (
-	setSambaEnabledFn = setSambaEnabled
-	userLookupFn      = user.Lookup
-	closeShareFn      = closeShare
-	sharesConfPath    = sharesConf
-	avahiServicePath  = avahiServiceFile
+	setSambaPasswordFn = setSambaPassword
+	setSambaEnabledFn  = setSambaEnabled
+	userLookupFn       = user.Lookup
+	closeShareFn       = closeShare
+	sharesConfPath     = sharesConf
+	avahiServicePath   = avahiServiceFile
 )
 
 func setSambaPassword(username, password string) error {
@@ -141,6 +142,10 @@ func reconcileUsers(st *State) error {
 				}
 			}
 			if err := setSambaEnabledFn(c.Username, c.Enabled); err != nil {
+				if strings.Contains(err.Error(), "Failed to find") {
+					log.Printf("reconcile passdb %s: %v", c.Username, err) //nolint:gosec // username is validated
+					continue
+				}
 				return err
 			}
 		}

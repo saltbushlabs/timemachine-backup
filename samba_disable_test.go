@@ -1,10 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -20,6 +20,16 @@ type sambaEnabledCall struct {
 }
 
 func TestSharesTmplBrowseable(t *testing.T) {
+	dir := t.TempDir()
+	origShares := sharesConfPath
+	origAvahi := avahiServicePath
+	t.Cleanup(func() {
+		sharesConfPath = origShares
+		avahiServicePath = origAvahi
+	})
+	sharesConfPath = filepath.Join(dir, "shares.conf")
+	avahiServicePath = filepath.Join(dir, "timemachine.service")
+
 	st := &State{
 		Repos: []*Repo{
 			{
@@ -50,33 +60,16 @@ func TestSharesTmplBrowseable(t *testing.T) {
 		},
 	}
 
-	type share struct {
-		Name, Path, Users string
-		Available         bool
-		QuotaGB           int
+	if err := writeConfigs(st); err != nil {
+		t.Fatalf("writeConfigs: %v", err)
 	}
-	var shares []share
-	for _, r := range st.Repos {
-		users := r.EnabledUsers()
-		if len(users) == 0 {
-			users = []string{"nobody"}
-		}
-		shares = append(shares, share{
-			Name:      r.Name,
-			Path:      repoPath(r.Name),
-			Users:     strings.Join(users, " "),
-			Available: r.Available(),
-			QuotaGB:   r.QuotaGB,
-		})
-	}
-
-	var buf bytes.Buffer
-	if err := sharesTmpl.Execute(&buf, shares); err != nil {
-		t.Fatalf("sharesTmpl.Execute: %v", err)
+	smbBytes, err := os.ReadFile(sharesConfPath) //nolint:gosec // test temp file created by t.TempDir
+	if err != nil {
+		t.Fatalf("read shares.conf: %v", err)
 	}
 
 	sections := map[string]string{}
-	for _, sec := range strings.Split(buf.String(), "\n[")[1:] {
+	for _, sec := range strings.Split(string(smbBytes), "\n[")[1:] {
 		if name, _, ok := strings.Cut(sec, "]"); ok {
 			sections[name] = "[" + sec
 		}
@@ -154,6 +147,17 @@ func TestReconcileUsersSyncsSambaEnabled(t *testing.T) {
 	}
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("setSambaEnabled calls = %+v, want %+v", calls, want)
+	}
+
+	// Missing passdb entries (volume drift) are logged and skipped instead of aborting boot.
+	setSambaEnabledFn = func(username string, _ bool) error {
+		if username == "bob" {
+			return errors.New("smbpasswd: exit status 1: Failed to find user bob in passdb backend.")
+		}
+		return nil
+	}
+	if err := reconcileUsers(st); err != nil {
+		t.Fatalf("reconcileUsers() unexpected error on missing passdb entry: %v", err)
 	}
 
 	wantErr := errors.New("smbpasswd failed")
@@ -410,4 +414,75 @@ func TestToggleCredentialRollbackOnStateWriteFailure(t *testing.T) {
 	if !reflect.DeepEqual(calls, want) {
 		t.Fatalf("setSambaEnabled calls = %+v, want rollback sequence %+v", calls, want)
 	}
+}
+
+func TestResetCredentialPreservesDisabledPassdb(t *testing.T) {
+	origSetPass := setSambaPasswordFn
+	origSetEnabled := setSambaEnabledFn
+	t.Cleanup(func() {
+		setSambaPasswordFn = origSetPass
+		setSambaEnabledFn = origSetEnabled
+	})
+
+	t.Run("disabled login re-applies disabled flag after smbpasswd -a", func(t *testing.T) {
+		var passUsers []string
+		var enabledCalls []sambaEnabledCall
+		setSambaPasswordFn = func(username, _ string) error {
+			passUsers = append(passUsers, username)
+			return nil
+		}
+		setSambaEnabledFn = func(username string, enabled bool) error {
+			enabledCalls = append(enabledCalls, sambaEnabledCall{username: username, enabled: enabled})
+			return nil
+		}
+
+		_, _, h, cookie, _ := newTestWebWithRepo(t, false)
+		form := url.Values{"password": {"new-strong-password"}}
+		req := httptest.NewRequest(http.MethodPost, "/repos/macbook/credentials/alice/reset", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		resp := rec.Result()
+		if err := resp.Body.Close(); err != nil {
+			t.Fatalf("close body: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("reset disabled credential = %d, want 200", resp.StatusCode)
+		}
+		if !reflect.DeepEqual(passUsers, []string{"alice"}) {
+			t.Fatalf("setSambaPassword calls = %v, want [alice]", passUsers)
+		}
+		want := []sambaEnabledCall{{username: "alice", enabled: false}}
+		if !reflect.DeepEqual(enabledCalls, want) {
+			t.Fatalf("setSambaEnabled calls = %+v, want %+v", enabledCalls, want)
+		}
+	})
+
+	t.Run("enabled login does not call setSambaEnabled", func(t *testing.T) {
+		var enabledCalls []sambaEnabledCall
+		setSambaPasswordFn = func(_, _ string) error { return nil }
+		setSambaEnabledFn = func(username string, enabled bool) error {
+			enabledCalls = append(enabledCalls, sambaEnabledCall{username: username, enabled: enabled})
+			return nil
+		}
+
+		_, _, h, cookie, _ := newTestWebWithRepo(t, true)
+		form := url.Values{"password": {"new-strong-password"}}
+		req := httptest.NewRequest(http.MethodPost, "/repos/macbook/credentials/alice/reset", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		resp := rec.Result()
+		if err := resp.Body.Close(); err != nil {
+			t.Fatalf("close body: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("reset enabled credential = %d, want 200", resp.StatusCode)
+		}
+		if len(enabledCalls) != 0 {
+			t.Fatalf("unexpected setSambaEnabled calls for enabled credential: %+v", enabledCalls)
+		}
+	})
 }
