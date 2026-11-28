@@ -67,6 +67,11 @@ type pageData struct {
 	TotalBytes int64
 }
 
+func shortHostname(host string) string {
+	short, _, _ := strings.Cut(strings.TrimSpace(host), ".")
+	return short
+}
+
 func newWeb(store *Store, sup *supervisor, stats *statsCache, hostname string) *web {
 	funcs := template.FuncMap{
 		"bytes": formatBytes,
@@ -78,7 +83,7 @@ func newWeb(store *Store, sup *supervisor, stats *statsCache, hostname string) *
 		pages[p] = template.Must(template.New("layout.html").Funcs(funcs).
 			ParseFS(templateFS, "templates/layout.html", "templates/"+p+".html"))
 	}
-	return &web{store: store, sup: sup, stats: stats, hostname: hostname, pages: pages, sessions: map[string]session{}}
+	return &web{store: store, sup: sup, stats: stats, hostname: shortHostname(hostname), pages: pages, sessions: map[string]session{}}
 }
 
 func (w *web) routes() http.Handler {
@@ -500,7 +505,7 @@ func (w *web) deleteRepo(rw http.ResponseWriter, r *http.Request) {
 // ---- credentials ----
 
 func newSecret(host, repo, username, password string) *secret {
-	u := url.URL{Scheme: "smb", User: url.UserPassword(username, password), Host: host + ".local", Path: "/" + repo}
+	u := url.URL{Scheme: "smb", User: url.UserPassword(username, password), Host: shortHostname(host) + ".local", Path: "/" + repo}
 	return &secret{Username: username, Password: password, TmutilURL: u.String()}
 }
 
