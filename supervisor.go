@@ -15,11 +15,15 @@ type supervisor struct {
 	mu       sync.Mutex
 	procs    map[string]*exec.Cmd // name -> running command, nil while down
 	stopping bool
+	stopCh   chan struct{}
 	wg       sync.WaitGroup
 }
 
 func newSupervisor() *supervisor {
-	return &supervisor{procs: map[string]*exec.Cmd{}}
+	return &supervisor{
+		procs:  map[string]*exec.Cmd{},
+		stopCh: make(chan struct{}),
+	}
 }
 
 func (s *supervisor) start(name string, argv ...string) {
@@ -59,11 +63,17 @@ func (s *supervisor) loop(name string, argv []string) {
 				return
 			}
 		}
-		log.Printf("%s exited: %v; restarting in %s", name, err, backoff)
 		if time.Since(started) > time.Minute {
 			backoff = time.Second
 		}
-		time.Sleep(backoff)
+		log.Printf("%s exited: %v; restarting in %s", name, err, backoff)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-timer.C:
+		case <-s.stopCh:
+			timer.Stop()
+			return
+		}
 		backoff = min(backoff*2, 30*time.Second)
 	}
 }
@@ -96,7 +106,10 @@ func (s *supervisor) healthy() bool {
 
 func (s *supervisor) stop() {
 	s.mu.Lock()
-	s.stopping = true
+	if !s.stopping {
+		s.stopping = true
+		close(s.stopCh)
+	}
 	s.mu.Unlock()
 	s.signal(syscall.SIGTERM)
 
